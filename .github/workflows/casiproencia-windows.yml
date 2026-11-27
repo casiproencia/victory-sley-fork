@@ -80,6 +80,17 @@ jobs:
           New-Item -ItemType Directory -Force package/target/release, dist | Out-Null
           Copy-Item $exe package/target/release/
           Copy-Item src/LICENSE,src/README.md,src/victory.example.toml -Destination package/
+          $sdkArchive = Join-Path $env:RUNNER_TEMP 'fidelityfx-v2.4.0.zip'
+          $sdkExtract = Join-Path $env:RUNNER_TEMP 'fidelityfx-v2.4.0'
+          Invoke-WebRequest 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/archive/refs/tags/v2.4.0.zip' -OutFile $sdkArchive
+          Expand-Archive $sdkArchive -DestinationPath $sdkExtract -Force
+          $sdk = Join-Path $sdkExtract 'FidelityFX-SDK-2.4.0'
+          $dll = Join-Path $sdk 'Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll'
+          $signature = Get-AuthenticodeSignature $dll
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Advanced Micro Devices') { throw 'AMD FidelityFX signature verification failed' }
+          New-Item -ItemType Directory -Force package/FidelityFX | Out-Null
+          Copy-Item $dll package/FidelityFX/
+          Copy-Item (Join-Path $sdk 'docs/license.md') package/FidelityFX/AMD-FidelityFX-LICENSE.md
           @'
           @echo off
           setlocal
