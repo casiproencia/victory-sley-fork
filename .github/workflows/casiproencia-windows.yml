@@ -1,0 +1,136 @@
+name: Windows x64 Release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/casiproencia-windows.yml']
+  schedule:
+    - cron: '23 * * * *'
+permissions: {}
+concurrency:
+  group: casiproencia-windows-release
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'casiproencia/victory-sley-fork'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.sync.outputs.sha }}
+      build: ${{ steps.sync.outputs.build }}
+    steps:
+      - id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          git init -q src
+          cd src
+          git -c core.hooksPath=/dev/null fetch --no-tags --depth=1 https://github.com/Spaghetih/victory-sley-fork.git refs/heads/main
+          sha=$(git rev-parse FETCH_HEAD)
+          old=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/upstream-main | cut -f1)
+          if [[ "$sha" != "$old" ]]; then
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            git -c core.hooksPath=/dev/null -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --force-with-lease="refs/heads/upstream-main:$old" "https://github.com/$GITHUB_REPOSITORY.git" "$sha:refs/heads/upstream-main"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""')
+          if [[ "$EVENT_NAME" != schedule || "$published" != win-x64-*-"$sha" ]]; then
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    outputs:
+      name: ${{ steps.package.outputs.name }}
+    steps:
+      - name: Fetch exact source commit
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          if ($env:SOURCE_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Invalid source commit' }
+          git init -q src
+          git -C src fetch --no-tags --depth=1 https://github.com/Spaghetih/victory-sley-fork.git $env:SOURCE_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C src checkout --detach FETCH_HEAD
+      - name: Build Release for MSVC x64
+        working-directory: src
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p victory
+      - id: package
+        name: Check executable and package ZIP
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          $exe = 'src/target/x86_64-pc-windows-msvc/release/victory.exe'
+          & $exe --help
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force package/target/release, dist | Out-Null
+          Copy-Item $exe package/target/release/
+          Copy-Item src/LICENSE,src/README.md,src/victory.example.toml -Destination package/
+          @'
+          @echo off
+          setlocal
+          pushd "%~dp0"
+          set "VICTORY_GAME_DIR=D:\GTA VI v1.0.2.1"
+          set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\victory\sley-fork\cache"
+          set "VICTORY_DATA_DIR=%LOCALAPPDATA%\victory\sley-fork\data"
+          set "GAME_EXE=%~1"
+          if not defined GAME_EXE set "GAME_EXE=%VICTORY_GAME_DIR%\GTA6.exe"
+          if not exist "%GAME_EXE%" (
+            echo Arrastra el ejecutable Xbox del juego sobre este BAT.
+            popd
+            pause
+            exit /b 2
+          )
+          if exist "%~dp0FidelityFX\amd_fidelityfx_upscaler_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0FidelityFX"
+          set "VICTORY_FFX_SHARPNESS=0.5"
+          set "VICTORY_FULLSCREEN=1"
+          "%~dp0target\release\victory.exe" run "%GAME_EXE%" --console series-s --execute
+          set "RESULT=%ERRORLEVEL%"
+          popd
+          if not "%RESULT%"=="0" pause
+          exit /b %RESULT%
+          '@ | Set-Content -Encoding ascii package/Jugar-Sley.bat
+          $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmssZ')
+          $name = 'victory-sley-fork-' + $stamp + '-' + $env:SOURCE_SHA
+          Compress-Archive -Path package/* -DestinationPath "dist/$name.zip"
+          Copy-Item "package/Jugar-Sley.bat" dist/
+          "name=$name" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: [sync, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.name }}
+      - name: Publish ZIP and launcher
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.build.outputs.name }}
+          SOURCE_SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag="win-x64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$SOURCE_SHA"
+          gh release create "$tag" "$NAME.zip" Jugar-Sley.bat --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "$NAME" --notes "Windows x64 Release. Source commit: $SOURCE_SHA. Corresponding source is available from this release's source archives."
